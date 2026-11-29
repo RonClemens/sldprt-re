@@ -98,6 +98,12 @@ so `new THREE.Matrix4().fromArray(m)` applies directly.
   will actually be converted.
 - `part_started {key}` / `part_done {key, url, tris, failed_faces, sec}` / `part_failed {key, reason}`
   (reasons are short codes: `timeout`, `unsupported_surface:<type>`, `ole2`, `no_body`, `missing_file`, `error:<text>`). A part with no decodable body fails with `error:NoBody(... [class=<cls>: detail])` and the event also carries `class`: `reader_gap` (a body is present but could not be decoded: a body type/version the reader lacks), `faceless` (bodies decode, none has faces: wire/sheet/reference geometry) or `empty` (no Parasolid geometry in the file).
+- `part_features {key, features}` - after a part's `part_done`, its mechanical features (`src/features.py`), for placing a circuit board in its
+  enclosure: `{units: "m", holes: [{at, axis, d, depth, span}], bosses: [{at, axis, d, length, span, hole}], cutouts: [{at, normal, u_axis, v_axis,
+  shape: "round"|"rect"|"other", w, h, area, outline: [[u, v]...], thickness}], standoff: {at, axis, length, od, hole, ends, section} | null}`, all in the
+  part's own frame (the frame of its GLB and its instance matrix). Holes and bosses are concave / convex cylinders covering most of a turn; cutouts are a
+  planar face's inner loops whose walls go in behind it (not where a boss rises), one record for both faces of a wall with its `thickness`; `standoff` is
+  set when the whole part is a standoff-sized prism on one axis. Not sent for a part whose features could not be read (the part itself is unaffected).
 - `progress {parts_done, parts_total, instances_ready, instances_total, elapsed_s}`. `instances_total` here is
   `instances_selected` from `convert_started`, not every instance in `plan` -- a deselected part is never "pending", it
   simply never existed for the rest of the job.

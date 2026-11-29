@@ -360,6 +360,9 @@ class Server:
                     if res.get('ok'): counts['ok'] += 1; j.ready[p['key']] = out
                     else: counts['bad'] += 1
                 if res.get('ok'): j.emit('part_done', key=p['key'], url=f'/jobs/{j.id}/parts/{p["key"]}.glb', tris=res['tris'], failed_faces=res['failed_faces'], sec=res['sec'])
+                if res.get('ok') and res.get('features'):
+                    try: j.emit('part_features', key=p['key'], features=json.load(open(out + '.features.json')))
+                    except Exception: pass
                 else: j.emit('part_failed', key=p['key'], reason=res.get('error', 'error'), **({'class': res['class']} if res.get('class') else {}))
                 ready = [i for i in inst if i['part'] in j.ready]
                 j.emit('progress', parts_done=counts['ok'] + counts['bad'], parts_total=counts['total'], instances_ready=len(ready), instances_total=len(inst), elapsed_s=round(time.time() - j.t0, 1))
