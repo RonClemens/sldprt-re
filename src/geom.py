@@ -119,10 +119,10 @@ class Sphere(Surf):
     def inv(s,P):
         d=np.asarray(P)-s.c; px=d@s.x; py=d@s.y
         return np.stack([np.arctan2(py,px),np.arctan2(d@s.a,np.hypot(px,py))],-1)
-def curve_fn(N,cid):
+def curve_fn(N,cid,hint=None):
     """section / profile curve of a swept or spun surface -> (eval(u)->(m,3), (u0,u1), closed). Unsupported curve types raise NotImplementedError."""
     n=N[cid]; t=n['name']
-    if t=='TRIMMED_CURVE': return curve_fn(N,n['basis_curve'])
+    if t=='TRIMMED_CURVE': return curve_fn(N,n['basis_curve'],hint)
     if t=='CIRCLE':
         c=np.array(n['centre']); nz=unit(n['normal']); x=unit(n['x_axis']); y=np.cross(nz,x); r=n['radius']
         return (lambda u: c+r*(np.cos(np.asarray(u,float))[...,None]*x+np.sin(np.asarray(u,float))[...,None]*y)),(0.0,TWO),True
@@ -132,6 +132,10 @@ def curve_fn(N,cid):
     if t=='B_CURVE':
         nb=Nurbs(N,n['nurbs'],False); closed=bool(getattr(nb,'periodic',False)) or bool(np.allclose(nb.curve(nb.range[0]),nb.curve(nb.range[1]),atol=1e-9))
         return (lambda u: nb.curve(u)),(float(nb.range[0]),float(nb.range[1])),closed
+    if t=='LINE' and hint is not None:     # a bare line: its extent comes from the surface's own start / end points
+        p0=np.array(n['pvec'],float); d=np.array(n['direction'],float); dd=d@d
+        u=sorted(float((np.array(h,float)-p0)@d/dd) for h in hint)
+        if u[1]-u[0]>1e-12: return (lambda u,p0=p0,d=d: p0+np.asarray(u,float)[...,None]*d),(u[0],u[1]),False
     raise NotImplementedError('section curve '+t)
 TWO=2*np.pi
 class Swept(Surf):
@@ -160,7 +164,7 @@ class Spun(Surf):
     """surface of revolution: the profile curve turned about the axis through `base` (angle u measured from the profile's own position)"""
     periodic_u=True
     def __init__(s,N,n):
-        s.f,(s.v0,s.v1),s.pclosed=curve_fn(N,n['profile']); s.b=np.array(n['base']); s.a=unit(n['axis'])
+        s.f,(s.v0,s.v1),s.pclosed=curve_fn(N,n['profile'],(n['start'],n['end'])); s.b=np.array(n['base']); s.a=unit(n['axis'])
         x=np.array(n['x_axis']); x=x-(x@s.a)*s.a; s.x=unit(x); s.y=np.cross(s.a,s.x)
         m=2049 if s.pclosed else 1025; s.vg=np.linspace(s.v0,s.v1,m,endpoint=not s.pclosed); s.step=(s.v1-s.v0)/m
         rel=s.f(s.vg)-s.b; s.rz=np.stack([np.hypot(rel@s.x,rel@s.y),rel@s.a],-1)
