@@ -90,40 +90,91 @@ class NoBody(ValueError):
     def __init__(self,cls,detail):
         self.cls=cls; self.detail=detail
         super().__init__('no decodable Parasolid body with faces found [class=%s: %s]'%(cls,detail))
-def _load_part(path,schema,log,bbox):
-    if is_ole2(path): raise ValueError('pre-2015 OLE2 SolidWorks file (unsupported)')
-    st=read_streams(path); best=None; seen=0; faceless=0; errs=[]
+def body_box(br):
+    """(lo,hi) of the body's vertex points (a cheap box: arcs can bulge past it), or None."""
+    pts=[n['pvec'] for n in br.N.values() if n['name']=='POINT' and n.get('pvec') is not None]
+    if not pts: return None
+    a=np.array(pts,float).reshape(-1,3); return a.min(0),a.max(0)
+def _vol(box): return 0.0 if box is None else float(np.prod(np.maximum(box[1]-box[0],0)))
+def decode_bodies(st,schema,log=lambda *a:None):
+    """Every decodable body with faces: [dict(name,k,br,nf,box)], plus (seen,faceless,errs). Geometry streams first; the
+    feature-history snapshots (fallback_transmits) only when nothing else yields a body."""
+    out=[]; seen=0; faceless=0; errs=[]
     for srcs in (geometry_transmits,fallback_transmits):
-        if srcs is fallback_transmits and best is not None: break
+        if srcs is fallback_transmits and out: break
         for name,k,raw in srcs(st):
             if b'TRANSMIT FILE (deltas)' in raw[:80]: continue
             seen+=1
             try: br=Brep(raw,schema)
             except Exception as e: log('skip',name,k,repr(e)); errs.append(repr(e)[:80]); continue
             nf=sum(1 for n in br.N.values() if n['name']=='FACE')
-            if not nf: faceless+=1
-            elif best is None or nf>best[0]: best=(nf,br)
-    if best is None:
+            if not nf: faceless+=1; continue
+            out.append(dict(name=name,k=k,br=br,nf=nf,box=body_box(br),history=srcs is fallback_transmits))
+    return out,(seen,faceless,errs)
+def _dedupe(bodies):
+    """the feature history repeats bodies: identical bounding box (to 10 um) and face count is one body"""
+    seen=set(); out=[]
+    for b in bodies:
+        key=(b['nf'],None if b['box'] is None else tuple(np.round(np.concatenate(b['box'])*1e5).astype(np.int64)))
+        if key in seen: continue
+        seen.add(key); out.append(b)
+    return out
+def select_bodies(bodies):
+    """-> (chosen bodies, rule). A multi-body part keeps its final bodies in *-Partition: every one of them is the part. Without
+    a Partition body (imported parts) LocalBodies / the feature history hold snapshots of intermediate states as well as the final
+    one, so the body with the most faces stays the choice (merging them would stack the history); the all-bodies check in
+    cover_warning still names a part that is more than the chosen body."""
+    part=[b for b in bodies if b['name'].endswith('-Partition')]
+    if part: return _dedupe(part),'partition'
+    best=None
+    for b in bodies:
+        if best is None or b['nf']>best['nf']: best=b
+    return [best],('feature-history' if best['history'] else 'single-largest')
+def cover_warning(chosen,bodies):
+    """Text when the chosen output covers clearly less than the box of all bodies in the file (a many-body part reduced to one
+    small body must not pass silently); None otherwise."""
+    uniq=_dedupe(bodies)
+    if len(uniq)<2: return None
+    cb=[b['box'] for b in chosen if b['box'] is not None]; ab=[b['box'] for b in uniq if b['box'] is not None]
+    if not cb or not ab: return None
+    lo=lambda L: np.min([x[0] for x in L],0); hi=lambda L: np.max([x[1] for x in L],0)
+    c=hi(cb)-lo(cb); a=hi(ab)-lo(ab)
+    if (c>=a*0.95-1e-4).all(): return None
+    return 'multi-body part, %d distinct bodies, output uses %d and covers %.0f%% of the all-bodies bounding box volume'%(len(uniq),len(chosen),100*float(np.prod(np.maximum(c,1e-9))/np.prod(np.maximum(a,1e-9))))
+def merge_meshes(rs):
+    """concatenate build_mesh results (P,N,I,color,fails) of several bodies"""
+    if len(rs)==1: return rs[0]
+    P=[];N=[];I=[];fails=[];base=0
+    for r in rs:
+        P.append(r[0]); N.append(r[1]); I.append(r[2]+base); base+=len(r[0]); fails.extend(r[4])
+    return np.vstack(P),np.vstack(N),np.vstack(I),rs[0][3],fails
+def _load_part(path,schema,log,bbox):
+    if is_ole2(path): raise ValueError('pre-2015 OLE2 SolidWorks file (unsupported)')
+    st=read_streams(path); bodies,(seen,faceless,errs)=decode_bodies(st,schema,log)
+    if not bodies:
         if errs: raise NoBody('reader_gap','%d of %d transmits failed to decode, e.g. %s'%(len(errs),seen,errs[0]))
         if seen: raise NoBody('faceless','%d transmits decoded, none with faces'%faceless)
         raise NoBody('empty','no Parasolid geometry in the file')
-    best[1].bbox=bbox
-    r=build_mesh(best[1],tess.tess_face,log=log)
-    if getattr(best[1],'truncated',False): r[4].append(('truncated','body cut off at 1 MiB in the file; geometry incomplete'))    # surfaced through the failed-face count
+    chosen,rule=select_bodies(bodies); warn=cover_warning(chosen,bodies)
+    log('bodies used',len(chosen),'of',len(_dedupe(bodies)),'distinct (',len(bodies),'decoded ), rule',rule)
+    rs=[]
+    for c in chosen:
+        c['br'].bbox=bbox; rs.append(build_mesh(c['br'],tess.tess_face,log=log))
+    r=merge_meshes(rs)
+    if any(getattr(c['br'],'truncated',False) for c in chosen): r[4].append(('truncated','body cut off at 1 MiB in the file; geometry incomplete'))    # surfaced through the failed-face count
+    if warn: r[4].append(('multibody',warn))
     return r
 def main():
     ap=argparse.ArgumentParser(); ap.add_argument('sldprt'); ap.add_argument('--schema',required=True); ap.add_argument('-o','--out',default='out')
     a=ap.parse_args(); os.makedirs(a.out,exist_ok=True)
     st=read_streams(a.sldprt); print(len(st),'streams')
-    best=None
-    for name,k,raw in geometry_transmits(st):
-        if b'TRANSMIT FILE (deltas)' in raw[:80]: continue
-        try: br=Brep(raw,a.schema)
-        except Exception as e: print('skip',name,k,repr(e)); continue
-        nf=sum(1 for n in br.N.values() if n['name']=='FACE'); print(name,'section',k,'nodes',len(br.N),'faces',nf)
-        if best is None or nf>best[0]: best=(nf,br,name)
-    nf,br,name=best; print('using',name,'with',nf,'faces')
-    P,Nm,I,color,fails=build_mesh(br,tess.tess_face,log=lambda *a:print(*a,flush=True))
+    bodies,_=decode_bodies(st,a.schema,lambda *x:print(*x))
+    if not bodies: raise SystemExit('no decodable Parasolid body with faces found')
+    for b in bodies: print(b['name'],'section',b['k'],'nodes',len(b['br'].N),'faces',b['nf'])
+    chosen,rule=select_bodies(bodies); warn=cover_warning(chosen,bodies)
+    print('using',len(chosen),'bodies of',len(_dedupe(bodies)),'distinct (rule %s),'%rule,sum(c['nf'] for c in chosen),'faces')
+    if warn: print('WARNING',warn)
+    P,Nm,I,color,fails=merge_meshes([build_mesh(c['br'],tess.tess_face,log=lambda *a:print(*a,flush=True)) for c in chosen])
     base=os.path.splitext(os.path.basename(a.sldprt))[0]
     write_glb(os.path.join(a.out,base+'.glb'),P,Nm,I,color,base); write_obj(os.path.join(a.out,base+'.obj'),P,Nm,I,1000.0,base)
     vol=(P[I[:,0]]*np.cross(P[I[:,1]],P[I[:,2]])).sum()/6
