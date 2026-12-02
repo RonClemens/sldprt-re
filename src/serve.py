@@ -546,7 +546,9 @@ def main():
     ap.add_argument('--allow-host', action='append', default=['github.com', 'githubusercontent.com'], help='hosts the helper may download from (import by URL); subdomains included')
     ap.add_argument('--public-url', help='the https URL of the tunnel to this helper; prints a ready-to-open ipb_viz link for the phone')
     ap.add_argument('--viewer', default='https://ronclemens.github.io/ipb_viz/')
+    ap.add_argument('--no-cache', action='store_true', help='bypass the conversion cache for this run: nothing is read from it or written to it (the cache files stay; delete <work>/cache to clear them)')
     a = ap.parse_args(); a.origins = set(a.origin)
+    if a.no_cache: os.environ['SLDPRT_NO_CACHE'] = '1'    # inherited by the conversion workers
     if a.token == 'auto': import secrets; a.token = secrets.token_urlsafe(18)
     S = Server(a)
     srv = ThreadingHTTPServer(('127.0.0.1', a.port), make_handler(S)); srv.daemon_threads = True
