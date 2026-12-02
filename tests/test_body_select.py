@@ -16,18 +16,27 @@ part_a = body('Config-0-FeatureBodies/LocalBodies', 772, (0.01, 0.01, 0.0017), (
 part_b = body('Config-0-FeatureBodies/LocalBodies', 772, (0.01, 0.01, 0.0017), (0.016, 0.056, 0.004), k=2)   # a repeat of part_a
 
 # the board has few faces: it must still win over a component body when it is the Partition body
-ch, rule = S.select_bodies([part_a, board, part_b])
-assert rule == 'partition' and ch == [board], (rule, len(ch))
+ch, rule, info = S.select_bodies([part_a, board, part_b])
+assert rule == 'partition-plus-components' and board in ch and part_a in ch and len(ch) == 2, (rule, len(ch))
+assert S.cover_warning(ch, [part_a, board, part_b]) is None                  # the merged result covers all bodies
+# a Partition body that already covers everything stays alone
+ch, rule, info = S.select_bodies([board, body('Config-0-FeatureBodies/LocalBodies', 9, (0.01, 0.01, 0.0), (0.02, 0.02, 0.001), k=7)])
+assert rule == 'partition' and ch == [board] and info['nested'] is None
+# stacked history: LocalBodies nest into each other -> Partition only, and the warning stays
+hist = [body('Config-0-FeatureBodies/LocalBodies', 10 + i, (0, 0, 0), (0.05 + 0.002 * i, 0.05 + 0.002 * i, 0.05 + 0.03 * i), k=10 + i) for i in range(6)]
+small = body('Config-0-Partition', 12, (0, 0, 0), (0.01, 0.01, 0.01), k=20)
+ch, rule, info = S.select_bodies([small] + hist)
+assert rule == 'partition-history' and ch == [small] and info['nested'] > 0.5 and S.cover_warning(ch, [small] + hist), (rule, info)
 
 # several distinct Partition bodies are all used; a repeated one is used once
 other = body('Config-0-Partition', 30, (0.2, 0, 0), (0.25, 0.05, 0.01), k=1)
 dup = body('Config-0-Partition', 10, (0, 0, 0), (0.057, 0.102, 0.0017), k=2)
-ch, rule = S.select_bodies([board, other, dup]); assert rule == 'partition' and len(ch) == 2
+ch, rule, info = S.select_bodies([board, other, dup]); assert rule == 'partition' and len(ch) == 2
 
 # no Partition body: the largest by faces, as before (a single-body part is unchanged)
-ch, rule = S.select_bodies([part_a, body('Config-0-FeatureBodies/LocalBodies', 40, (0, 0, 0), (0.001, 0.001, 0.001), k=3)])
+ch, rule, info = S.select_bodies([part_a, body('Config-0-FeatureBodies/LocalBodies', 40, (0, 0, 0), (0.001, 0.001, 0.001), k=3)])
 assert rule == 'single-largest' and ch == [part_a]
-ch, rule = S.select_bodies([body('Config-0-ResolvedFeatures', 5, (0, 0, 0), (1, 1, 1), history=True)]); assert rule == 'feature-history'
+ch, rule, info = S.select_bodies([body('Config-0-ResolvedFeatures', 5, (0, 0, 0), (1, 1, 1), history=True)]); assert rule == 'feature-history'
 
 # the coverage warning: names a many-body part reduced to one small body, and stays silent otherwise
 assert S.cover_warning([board], [board, part_a, part_b])                     # components stand proud of the board (z): named, so a person decides board only or board with components

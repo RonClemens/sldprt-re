@@ -62,8 +62,8 @@ def fallback_transmits(streams):
             if raw[:2]==b'PS': yield name,k,raw
 def is_ole2(path):
     with open(path,'rb') as f: return f.read(4)==b'\xd0\xcf\x11\xe0'
-CACHE_VERSION='6'    # bump when tessellation output changes (new surface types, boundary fixes) so stale cached meshes are not reused
-SELECT_RULE='partition-v1'    # which bodies make the mesh (select_bodies): part of the cache key, so a later change of that rule cannot serve stale meshes. Bump it with the rule.
+CACHE_VERSION='7'    # bump when tessellation output changes (new surface types, boundary fixes) so stale cached meshes are not reused
+SELECT_RULE='partition-plus-components-v2'    # which bodies make the mesh (select_bodies): part of the cache key, so a later change of that rule cannot serve stale meshes. Bump it with the rule.
 def _cache_file(path,bbox):
     d=os.environ.get('SLDPRT_CACHE')
     if not d or os.environ.get('SLDPRT_NO_CACHE'): return None    # SLDPRT_NO_CACHE=1 (serve.py --no-cache): neither read nor write the cache
@@ -120,17 +120,36 @@ def _dedupe(bodies):
         if key in seen: continue
         seen.add(key); out.append(b)
     return out
+def _nested_share(bodies):
+    """fraction of the distinct bodies whose box lies fully inside another's (10 um tolerance on the 10 um-rounded boxes, plus 0.1 mm
+    for arcs that bulge past the vertex box). Stacked feature-history snapshots nest almost completely; mounted components rarely do."""
+    bs=[b['box'] for b in bodies if b['box'] is not None]
+    if len(bs)<2: return 0.0
+    lo=np.array([b[0] for b in bs]); hi=np.array([b[1] for b in bs]); tol=1e-4; n=len(bs); inside=0
+    for i in range(n):
+        m=((lo-tol<=lo[i]).all(1))&((hi+tol>=hi[i]).all(1)); m[i]=False
+        if m.any(): inside+=1
+    return inside/n
+NEST_HISTORY=0.5     # a nested share above this means the extra bodies are history snapshots, not mounted components
 def select_bodies(bodies):
-    """-> (chosen bodies, rule). A multi-body part keeps its final bodies in *-Partition: every one of them is the part. Without
-    a Partition body (imported parts) LocalBodies / the feature history hold snapshots of intermediate states as well as the final
-    one, so the body with the most faces stays the choice (merging them would stack the history); the all-bodies check in
-    cover_warning still names a part that is more than the chosen body."""
+    """-> (chosen bodies, rule, info). A multi-body part keeps its final bodies in *-Partition: every distinct one is the part.
+    When those cover clearly less than the box of all bodies (a board whose mounted components are separate bodies), the distinct
+    LocalBodies join them, unless they nest into each other (stacked feature-history snapshots: nested share > NEST_HISTORY), in which
+    case the Partition bodies stay the choice and the cover warning names the part. Without a Partition body (imported parts) the
+    body with the most faces stays the choice. info = {distinct, nested} (nested: share among the distinct non-Partition bodies, or None)."""
     part=[b for b in bodies if b['name'].endswith('-Partition')]
-    if part: return _dedupe(part),'partition'
+    info=dict(distinct=len(_dedupe(bodies)),nested=None)
+    if part:
+        p=_dedupe(part); rest=[b for b in bodies if not b['name'].endswith('-Partition')]
+        if rest and cover_warning(p,bodies):
+            loc=_dedupe(rest); info['nested']=_nested_share(loc)
+            if info['nested']<=NEST_HISTORY: return _dedupe(p+loc),'partition-plus-components',info
+            return p,'partition-history',info
+        return p,'partition',info
     best=None
     for b in bodies:
         if best is None or b['nf']>best['nf']: best=b
-    return [best],('feature-history' if best['history'] else 'single-largest')
+    return [best],('feature-history' if best['history'] else 'single-largest'),info
 def cover_warning(chosen,bodies):
     """Text when the chosen output covers clearly less than the box of all bodies in the file (a many-body part reduced to one
     small body must not pass silently); None otherwise."""
@@ -156,8 +175,8 @@ def _load_part(path,schema,log,bbox):
         if errs: raise NoBody('reader_gap','%d of %d transmits failed to decode, e.g. %s'%(len(errs),seen,errs[0]))
         if seen: raise NoBody('faceless','%d transmits decoded, none with faces'%faceless)
         raise NoBody('empty','no Parasolid geometry in the file')
-    chosen,rule=select_bodies(bodies); warn=cover_warning(chosen,bodies)
-    log('bodies used',len(chosen),'of',len(_dedupe(bodies)),'distinct (',len(bodies),'decoded ), rule',rule)
+    chosen,rule,info=select_bodies(bodies); warn=cover_warning(chosen,bodies)
+    log('bodies used',len(chosen),'of',info['distinct'],'distinct (',len(bodies),'decoded ), rule',rule+('' if info['nested'] is None else ', containment share %.0f%%'%(100*info['nested'])))
     rs=[]
     for c in chosen:
         c['br'].bbox=bbox; rs.append(build_mesh(c['br'],tess.tess_face,log=log))
@@ -172,8 +191,8 @@ def main():
     bodies,_=decode_bodies(st,a.schema,lambda *x:print(*x))
     if not bodies: raise SystemExit('no decodable Parasolid body with faces found')
     for b in bodies: print(b['name'],'section',b['k'],'nodes',len(b['br'].N),'faces',b['nf'])
-    chosen,rule=select_bodies(bodies); warn=cover_warning(chosen,bodies)
-    print('using',len(chosen),'bodies of',len(_dedupe(bodies)),'distinct (rule %s),'%rule,sum(c['nf'] for c in chosen),'faces')
+    chosen,rule,info=select_bodies(bodies); warn=cover_warning(chosen,bodies)
+    print('using',len(chosen),'bodies of',info['distinct'],'distinct (rule %s%s),'%(rule,'' if info['nested'] is None else ', containment share %.0f%%'%(100*info['nested'])),sum(c['nf'] for c in chosen),'faces')
     if warn: print('WARNING',warn)
     P,Nm,I,color,fails=merge_meshes([build_mesh(c['br'],tess.tess_face,log=lambda *a:print(*a,flush=True)) for c in chosen])
     base=os.path.splitext(os.path.basename(a.sldprt))[0]
