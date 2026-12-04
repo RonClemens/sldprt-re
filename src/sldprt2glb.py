@@ -100,7 +100,7 @@ def _vol(box): return 0.0 if box is None else float(np.prod(np.maximum(box[1]-bo
 def decode_bodies(st,schema,log=lambda *a:None):
     """Every decodable body with faces: [dict(name,k,br,nf,box)], plus (seen,faceless,errs). Geometry streams first; the
     feature-history snapshots (fallback_transmits) only when nothing else yields a body."""
-    out=[]; seen=0; faceless=0; errs=[]
+    out=[]; seen=0; faceless=0; errs=[]; wo=0
     for srcs in (geometry_transmits,fallback_transmits):
         if srcs is fallback_transmits and out: break
         for name,k,raw in srcs(st):
@@ -109,8 +109,12 @@ def decode_bodies(st,schema,log=lambda *a:None):
             try: br=Brep(raw,schema)
             except Exception as e: log('skip',name,k,repr(e)); errs.append(repr(e)[:80]); continue
             nf=sum(1 for n in br.N.values() if n['name']=='FACE')
-            if not nf: faceless+=1; continue
+            if not nf:
+                faceless+=1
+                if all(n['name']=='WORLD' for n in br.N.values()): wo+=1          # a transmit with the WORLD record only: no body, edge or surface in it
+                continue
             out.append(dict(name=name,k=k,br=br,nf=nf,box=body_box(br),history=srcs is fallback_transmits))
+    decode_bodies.world_only=wo          # of the faceless transmits, how many hold the WORLD record only (read by _load_part for the NoBody detail)
     return out,(seen,faceless,errs)
 def _dedupe(bodies):
     """the feature history repeats bodies: identical bounding box (to 10 um) and face count is one body"""
@@ -173,7 +177,7 @@ def _load_part(path,schema,log,bbox):
     st=read_streams(path); bodies,(seen,faceless,errs)=decode_bodies(st,schema,log)
     if not bodies:
         if errs: raise NoBody('reader_gap','%d of %d transmits failed to decode, e.g. %s'%(len(errs),seen,errs[0]))
-        if seen: raise NoBody('faceless','%d transmits decoded, none with faces'%faceless)
+        if seen: raise NoBody('faceless','%d transmits decoded, none with faces (%d WORLD record only)'%(faceless,getattr(decode_bodies,'world_only',0)))
         raise NoBody('empty','no Parasolid geometry in the file')
     chosen,rule,info=select_bodies(bodies); warn=cover_warning(chosen,bodies)
     log('bodies used',len(chosen),'of',info['distinct'],'distinct (',len(bodies),'decoded ), rule',rule+('' if info['nested'] is None else ', containment share %.0f%%'%(100*info['nested'])))
