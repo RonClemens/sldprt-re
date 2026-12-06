@@ -45,3 +45,14 @@ w = S.cover_warning([board], [board, big]); assert w and '2 distinct bodies' in 
 assert S.cover_warning([board, big], [board, big]) is None
 assert S.cover_warning([board], [board, dup]) is None                        # the same body twice is one body
 print('ok')
+# a Move/Copy Body part: the final body in -Partition, and the same body at its old place (clear of it) as a LocalBodies body: only the Partition body is the part
+label_final = body('Config-0-Partition', 6, (0.06374, 0.08532, -0.14905), (0.08914, 0.09485, -0.14892), k=30)
+label_old = body('Config-0-FeatureBodies/LocalBodies', 103, (0, 0, 0), (0.0254, 0.00952, 0.00013), k=31)
+ch, rule, info = S.select_bodies([label_old, label_final])
+assert rule == 'partition-moved-copy' and ch == [label_final] and info['displaced'] == 1, (rule, info)
+assert S.cover_warning(ch, [label_old, label_final])            # still named: the part has a second body the output leaves out
+# a component that overlaps or touches the board still joins it, a stray one far from it does not
+stray = body('Config-0-FeatureBodies/LocalBodies', 50, (0.5, 0.5, 0.5), (0.51, 0.51, 0.51), k=40)
+ch, rule, info = S.select_bodies([part_a, board, stray])
+assert rule == 'partition-plus-components' and part_a in ch and stray not in ch and info['displaced'] == 1, (rule, len(ch), info)
+print('body selection ok')

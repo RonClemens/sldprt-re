@@ -57,7 +57,7 @@ def fallback_transmits(streams):
 def is_ole2(path):
     with open(path,'rb') as f: return f.read(4)==b'\xd0\xcf\x11\xe0'
 CACHE_VERSION='14'    # bump when tessellation output changes (new surface types, boundary fixes) so stale cached meshes are not reused
-SELECT_RULE='partition-plus-components-v2'    # which bodies make the mesh (select_bodies): part of the cache key, so a later change of that rule cannot serve stale meshes. Bump it with the rule.
+SELECT_RULE='partition-plus-components-v3'    # which bodies make the mesh (select_bodies): part of the cache key, so a later change of that rule cannot serve stale meshes. Bump it with the rule.
 def _cache_file(path,bbox):
     d=os.environ.get('SLDPRT_CACHE')
     if not d or os.environ.get('SLDPRT_NO_CACHE'): return None    # SLDPRT_NO_CACHE=1 (serve.py --no-cache): neither read nor write the cache
@@ -128,6 +128,14 @@ def _nested_share(bodies):
         m=((lo-tol<=lo[i]).all(1))&((hi+tol>=hi[i]).all(1)); m[i]=False
         if m.any(): inside+=1
     return inside/n
+def _touches(b,parts):
+    """whether body b's box meets the Partition bodies' box, allowing a margin of 10% of its diagonal (2 mm at least): mounted components sit on / in the board;
+    a body that is clear of it by more than that is the part before a Move/Copy Body feature moved it (the same body at its old place), not a component."""
+    if b['box'] is None: return True
+    pb=[x['box'] for x in parts if x['box'] is not None]
+    if not pb: return True
+    lo=np.min([x[0] for x in pb],0); hi=np.max([x[1] for x in pb],0); m=max(0.002,0.1*float(np.linalg.norm(hi-lo)))
+    return bool(((b['box'][0]<=hi+m)&(b['box'][1]>=lo-m)).all())
 NEST_HISTORY=0.5     # a nested share above this means the extra bodies are history snapshots, not mounted components
 def select_bodies(bodies):
     """-> (chosen bodies, rule, info). A multi-body part keeps its final bodies in *-Partition: every distinct one is the part.
@@ -136,12 +144,15 @@ def select_bodies(bodies):
     case the Partition bodies stay the choice and the cover warning names the part. Without a Partition body (imported parts) the
     body with the most faces stays the choice. info = {distinct, nested} (nested: share among the distinct non-Partition bodies, or None)."""
     part=[b for b in bodies if b['name'].endswith('-Partition')]
-    info=dict(distinct=len(_dedupe(bodies)),nested=None)
+    info=dict(distinct=len(_dedupe(bodies)),nested=None,displaced=0)
     if part:
         p=_dedupe(part); rest=[b for b in bodies if not b['name'].endswith('-Partition')]
         if rest and cover_warning(p,bodies):
             loc=_dedupe(rest); info['nested']=_nested_share(loc)
-            if info['nested']<=NEST_HISTORY: return _dedupe(p+loc),'partition-plus-components',info
+            if info['nested']<=NEST_HISTORY:
+                near=[b for b in loc if _touches(b,p)]; info['displaced']=len(loc)-len(near)
+                if not near: return p,'partition-moved-copy',info          # the only other bodies lie clear of the final one: the part before it was moved, not components
+                return _dedupe(p+near),'partition-plus-components',info
             return p,'partition-history',info
         return p,'partition',info
     best=None
