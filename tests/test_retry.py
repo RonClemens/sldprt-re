@@ -32,7 +32,7 @@ try:
     assert feats and set(feats) <= done and all(set(f) >= {'units', 'holes', 'bosses', 'cutouts', 'standoff'} for f in feats.values()), (sorted(feats), sorted(done))
     print('part features sent:', len(feats), 'of', len(done), 'parts,', sum(len(f['holes']) for f in feats.values()), 'holes,', sum(len(f['cutouts']) for f in feats.values()), 'openings')
     for _ in range(3): run()
-    jobs = [d for d in os.listdir(work) if d not in ('cache', 'uploads')]; assert len(jobs) <= 3, jobs     # newest 2 kept + the one just finished
+    jobs = [d for d in os.listdir(work) if d not in ('cache', 'uploads', 'asm')]; assert len(jobs) <= 3, jobs     # newest 2 kept + the one just finished
     assert not any(f.startswith('upload') for d in jobs for f in os.listdir(os.path.join(work, d))), 'upload copies must be removed'
     print('pruning ok:', len(jobs), 'job dirs'); print('OK')
 finally: p.kill()

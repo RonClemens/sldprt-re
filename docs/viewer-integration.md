@@ -46,6 +46,7 @@ so `new THREE.Matrix4().fromArray(m)` applies directly.
 | Endpoint | Purpose |
 |---|---|
 | `POST /jobs` | Body = the raw file (`.sldprt`, `.sldasm` or `.zip`), header `X-Filename`. Streams to disk. Returns `{job}`. |
+| `POST /jobs` (JSON `{"cached": identity, "filename"}`) | Starts an import of a file the helper already imported, **without an upload** (the whole-assembly cache, `docs/perf-helper.md`). `identity` is `src/asmcache.py`'s `file_identity` (the viewer computes the same in `sld-helper-client.js`, `fileIdentity`). `200 {job, cached: true}`, or `404` when the helper does not have it: upload as usual. Events are the same as a cold import's, with `cached: true` on `plan`, on each `part_done` that came from the cache, and on `job_done` (plus `converted`, the number of parts it still had to convert). |
 | `GET /jobs/{job}/events` | SSE stream of the events below (replays history on reconnect via `Last-Event-ID`). |
 | `GET /jobs/{job}/parts/{key}.glb` | One part, in part coordinates, shared by all of its instances. |
 | `GET /jobs/{job}/assembly.glb` | The assembly with whatever has finished so far (the "export partial" button). |
@@ -114,8 +115,10 @@ so `new THREE.Matrix4().fromArray(m)` applies directly.
 ### Server behaviour
 
 - Parts are converted in parallel in **separate processes with a hard kill on timeout** (per-part default 600 s, configurable with `--timeout`; a part that times out is retried once with `--retry-factor` times that).
+  The processes are `--jobs` **persistent workers** (`src/convpool.py`, `src/worker.py`) started with the helper and reused across parts and jobs; a killed or crashed worker is replaced, and each is replaced after 100 parts. `--one-shot-workers` goes back to a new process per part.
   Hangs inside native numpy code cannot be interrupted by an in-process alarm; this was observed on the facility data.
 - Results are cached on disk by file hash (+ bounding box), so re-importing is instant and a cancelled job loses nothing.
+- **Whole-assembly cache** (`src/asmcache.py`, `<work>/asm`, `--asm-cache-gb`, default 20, least recently used first): each imported file is kept with its plan, drawings, properties, mates and part GLBs. Opening it again replays those at once (no upload with `{"cached": ...}`, no extraction, no planning, no conversion) and only converts parts an earlier selection left out. `--no-cache` turns it off with the part cache.
 - Order: smallest parts first (fast visible progress); heavy outliers last.
 - A part referenced by an assembly but absent from the upload is reported as `missing_file` and stays a box. A `Copy_of_X` / `Copy of X` reference is first retried as `X` before being declared missing.
 - One job at a time per helper by default; a second import cancels the first.

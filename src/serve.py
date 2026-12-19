@@ -3,13 +3,14 @@
 usage: serve.py [--token T|auto] [--public-url https://tunnel] [--allow-host H] [--replay JOBDIR [--speed X]] [--port 8765] [--origin https://ronclemens.github.io] [--jobs N] [--timeout SEC] [--work DIR]
 POST /jobs (raw .sldprt/.sldasm/.zip body, header X-Filename) -> {job}; GET /jobs/<id>/events (SSE); GET /jobs/<id>/parts/<key>.glb;
 GET /jobs/<id>/assembly.glb; GET /jobs/<id>/docs/<n>.pdf; GET /jobs/<id>/sheets/<n>.png; POST /jobs/<id>/cancel; GET /health. Binds to loopback only."""
-import argparse, hashlib, json, os, re, shutil, subprocess, sys, tempfile, threading, time, uuid
+import argparse, collections, hashlib, json, os, re, shutil, subprocess, sys, tempfile, threading, time, uuid
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
-SCHEMA = os.path.join(HERE, 'sch_13006_s_t.txt'); VERSION = '0.1'
+SCHEMA = os.path.join(HERE, 'sch_13006_s_t.txt'); VERSION = '0.2'
 import numpy as np
 from batch import safe_extract, walk
+from asmcache import AsmCache, file_identity, valid_id
 def _np(o):
     if hasattr(o, 'tolist'): return o.tolist()
     return str(o)
@@ -36,6 +37,23 @@ class Server:
         s.a = a; s.root = os.path.abspath(os.path.expanduser(a.work)) if a.work else os.path.join(os.path.expanduser('~'), '.sldprt-re', 'work'); os.makedirs(s.root, exist_ok=True)
         s.cache = os.path.join(s.root, 'cache'); s.jobs = {}; s.lock = threading.Lock()
         s.updir = os.path.join(s.root, 'uploads'); os.makedirs(s.updir, exist_ok=True); s.uploads = {}
+        # one numpy thread per worker: N workers x N BLAS threads oversubscribes a laptop and turns slow parts into timeouts
+        s.worker_env = dict(os.environ, SLDPRT_CACHE=s.cache, OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', MKL_NUM_THREADS='1')
+        use_ac = getattr(a, 'asm_cache_gb', 0) > 0 and not getattr(a, 'no_cache', False) and not getattr(a, 'replay', None)
+        s.ac = AsmCache(os.path.join(s.root, 'asm'), int(a.asm_cache_gb * (1 << 30))) if use_ac else None
+        if s.ac: threading.Thread(target=s.ac.evict, daemon=True).start()
+        s.pool = None
+        if not getattr(a, 'one_shot_workers', False) and not getattr(a, 'replay', None):
+            from convpool import ConvPool
+            s.pool = ConvPool(max(1, a.jobs), s.worker_env)
+    def start_cached(s, ident, filename):
+        """an import of a file the helper already has (asked by its identity, see asmcache.py): no upload"""
+        with s.lock:
+            for j in s.jobs.values():
+                if not j.done: s.stop(j)
+        s.prune(); j = Job(s.root, filename); j.cached_ident = ident
+        with s.lock: s.jobs[j.id] = j
+        threading.Thread(target=s.run, args=(j, filename), daemon=True).start(); return j
     def start(s, filename, upload_path):
         with s.lock:
             for j in s.jobs.values():       # one job at a time: a new import cancels the previous one
@@ -251,17 +269,128 @@ class Server:
                 inst.append(dict(id=len(inst), path=full_path, part=key, name=name, nha=nha, level=level, matrix=M.reshape(-1).tolist(), bbox=world,
                                  hidden=bool(it['hidden']), suppressed=bool(it['suppressed']), config=it.get('cfg')))
         return inst, parts, sorted(missing)
+    # ---- the import itself
+    def wait_select(s, j):
+        """the pause after 'plan' for the viewer's "choose what to load" modal; returns False when the job was cancelled meanwhile"""
+        # A single flat wait can't tell "genuinely abandoned" from "a person still has the
+        # 'choose what to load' modal open but got pulled away for a while" -- no fixed
+        # --select-timeout is ever long enough for every real interruption, and picking a
+        # bigger one just makes a truly abandoned tab wait that much longer to fail open. So
+        # instead this re-checks in short slices against last_select_activity, which /keepalive
+        # bumps while that modal is actually on screen: real engagement (even just having the
+        # page open and pinging) keeps pushing the deadline out indefinitely, while a tab that
+        # never sends a ping at all -- closed, crashed, or an older viewer that doesn't know
+        # about /keepalive -- still converges on the configured timeout exactly as before.
+        j.last_select_activity = time.time()
+        while True:
+            remaining = s.a.select_timeout - (time.time() - j.last_select_activity)
+            if remaining <= 0: break                        # idle (no answer, no keepalive) for the full timeout: fail open for real
+            if j.convert_ready.wait(min(remaining, 30)): break  # explicit /select or cancel arrived
+        # Event.wait(timeout) timing out does NOT set the event -- only .set() does. Without
+        # this, a /select that arrives after the timeout already fired would still find
+        # convert_ready unset, pass S.select()'s "already closed?" check, and get a
+        # misleading {ok: true} back even though this thread already read j.selected and
+        # moved on; the late answer would be silently ignored despite claiming success. This
+        # closes the gate for real the moment the wait is over, by whichever path it ended.
+        j.convert_ready.set()
+        if j.cancel:
+            j.emit('job_done', ok=False, error='cancelled', cancelled=True, seconds=round(time.time() - j.t0, 1)); return False
+        return True
+    def chosen_instances(s, j, inst):
+        leaf_ids = {i['id'] for i in inst if i['part']}
+        sel = j.selected if j.selected is not None else 'all'  # no answer within the timeout: fail open, convert everything
+        chosen = leaf_ids if sel == 'all' else (leaf_ids & sel)
+        j.emit('convert_started', instances_selected=len(chosen), instances_total=len(leaf_ids))
+        # Everything below this point only ever dealt with real (non-assembly) instances --
+        # dropping deselected leaves and every assembly row here keeps that true.
+        return [i for i in inst if i['id'] in chosen]
+    def convert_parts(s, j, inst, todo, counts):
+        """convert `todo` (part records with a path) and report each as it finishes; counts['ok'|'bad'] are updated"""
+        lk = threading.Lock(); retry = []
+        os.makedirs(os.path.join(j.dir, 'parts'), exist_ok=True)
+        def convert_one(p, out, timeout):
+            if s.pool:      # a persistent worker (convpool.py): no interpreter start or imports per part
+                return s.pool.run(p['path'], SCHEMA, out, p.get('bbox'), timeout, on_proc=j.procs.add, off_proc=j.procs.discard)
+            # -E (not -I): -I also drops the user site-packages dir, which is where a
+            # venv-less `pip install --user numpy scipy` (our own Windows setup script)
+            # puts them -- under -I those imports 404 even though serve.py's own process
+            # (started without -I) can see them fine. -E alone still ignores every PYTHON*
+            # env var this subprocess would otherwise inherit.
+            pr = subprocess.Popen([sys.executable, '-E', os.path.join(HERE, 'warm.py'), p['path'], SCHEMA, out, json.dumps(p.get('bbox'))], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=s.worker_env)
+            j.procs.add(pr)
+            try: so, se = pr.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired: pr.kill(); pr.communicate(); res = dict(ok=False, error='timeout')
+            else: res = json.loads(so.strip().splitlines()[-1]) if so.strip() else dict(ok=False, error='crashed: ' + se[-120:])
+            j.procs.discard(pr); return res
+        def work(p, timeout=None, last=False):
+            if j.cancel: return
+            out = os.path.join(j.dir, 'parts', p['key'] + '.glb'); j.emit('part_started', key=p['key']); t1 = time.time()
+            try: res = convert_one(p, out, timeout or s.a.timeout)
+            except Exception as e: res = dict(ok=False, error='error:' + repr(e)[:100])
+            if j.cancel: return
+            if res.get('error') == 'timeout' and not last:      # slow machine, not a broken part: retried below with more time and less contention
+                retry.append(p); j.emit('part_retry', key=p['key'], after_s=round(time.time() - t1)); return
+            with lk:
+                if res.get('ok'): counts['ok'] += 1; j.ready[p['key']] = out
+                else: counts['bad'] += 1
+            if res.get('ok'): j.emit('part_done', key=p['key'], url=f'/jobs/{j.id}/parts/{p["key"]}.glb', tris=res['tris'], failed_faces=res['failed_faces'], sec=res['sec'])
+            if res.get('ok') and res.get('features'):
+                try: j.emit('part_features', key=p['key'], features=json.load(open(out + '.features.json')))
+                except Exception: pass
+            else: j.emit('part_failed', key=p['key'], reason=res.get('error', 'error'), **({'class': res['class']} if res.get('class') else {}))
+            s.progress(j, inst, counts)
+        # Order (--order): 'mixed' (default) has a third of the workers (at least one) start on the biggest parts while the rest go
+        # smallest first, so the first parts still show at once and the big ones are not all left for the end, where they used to keep
+        # one or two workers busy for minutes after the others had nothing left (Hydro: 90% of the parts at 935 s, the last at 2,017 s).
+        order = getattr(s.a, 'order', 'mixed'); dq = collections.deque(todo); dl = threading.Lock(); n = max(1, s.a.jobs)
+        big = 0 if order == 'small-first' or n == 1 and order == 'mixed' else n if order == 'big-first' else max(1, n // 3)
+        def runner(from_big):
+            while not j.cancel:
+                with dl:
+                    if not dq: return
+                    p = dq.pop() if from_big else dq.popleft()
+                work(p)
+        ts = [threading.Thread(target=runner, args=(k < big,), daemon=True) for k in range(n)]
+        for t in ts: t.start()
+        for t in ts: t.join()
+        if retry and not j.cancel:
+            with ThreadPoolExecutor(max(1, s.a.jobs // 2)) as ex: list(ex.map(lambda p: work(p, s.a.timeout * s.a.retry_factor, True), sorted(retry, key=lambda p: p['bytes'])))
+    def progress(s, j, inst, counts):
+        ready = [i for i in inst if i['part'] in j.ready]
+        j.emit('progress', parts_done=counts['ok'] + counts['bad'], parts_total=counts['total'], instances_ready=len(ready), instances_total=len(inst), elapsed_s=round(time.time() - j.t0, 1))
+    def emit_mates(s, j, asm):
+        try:
+            from sldasm_mates import build_report
+            os.environ['SLD_SEARCH_ROOT'] = os.path.join(j.dir, 'src')    # mate resolution reads part faces: it must find parts and virtual components too
+            rep = build_report(asm, SCHEMA)
+            j.emit('mates', **json.loads(json.dumps(dict(joints=rep['joints'], mates=[{k: m[k] for k in ('name', 'type', 'entities', 'params', 'check') if k in m} for m in rep['mates']]), default=_np)))
+        except Exception as e: j.emit('mates_unavailable', reason=repr(e)[:150])
+    def unpack(s, j, source, filename):
+        """the upload into <job>/src (ZIP extracted, or the one file copied), virtual components written out; returns (files, asms, vrep)"""
+        src = os.path.join(j.dir, 'src'); os.makedirs(src, exist_ok=True)
+        if source.lower().endswith('.zip'): safe_extract(source, src)
+        else: shutil.copy(source, os.path.join(src, filename))
+        asms = walk(src, '.sldasm'); vrep = dict(written=[], unmatched=[], ambiguous=[])
+        if asms:
+            from virtualcomp import materialize   # virtual components are embedded in their assembly: write them out as ordinary parts
+            vrep = materialize(src, log=lambda *a: None)
+        j.src = src
+        return walk(src, '.sldprt') + asms, asms, vrep
     def run(s, j, filename):
         try:
-            ext = os.path.splitext(filename)[1].lower(); up = os.path.join(j.dir, 'upload' + ext); src = os.path.join(j.dir, 'src'); os.makedirs(src)
-            if ext == '.zip': n = safe_extract(up, src)
-            else: shutil.copy(up, os.path.join(src, filename))
-            os.remove(up)    # the extracted copy is all that is needed; a 1.4 GB upload would otherwise stay on disk
-            asms = walk(src, '.sldasm'); vrep = dict(written=[], unmatched=[], ambiguous=[])
-            if asms:
-                from virtualcomp import materialize   # virtual components are embedded in their assembly: write them out as ordinary parts
-                vrep = materialize(src, log=lambda *a: None)
-            files = walk(src, '.sldprt') + asms
+            ext = os.path.splitext(filename)[1].lower(); up = os.path.join(j.dir, 'upload' + ext)
+            ident = getattr(j, 'cached_ident', None) or (file_identity(up) if s.ac else None)
+            hit = s.ac.get(ident) if (s.ac and ident) else None
+            if hit:
+                if os.path.exists(up): os.remove(up)     # the same file is already kept with its entry
+                return s.run_cached(j, filename, ident, hit)
+            if getattr(j, 'cached_ident', None):        # asked to start from a cache entry that is gone: the viewer uploads instead
+                j.emit('job_done', ok=False, error='not_cached', seconds=round(time.time() - j.t0, 1)); return
+            if s.ac:    # a new entry keeps the upload as its source (a move): the next open of this file skips the upload and the conversion
+                source = os.path.join(s.ac.begin(ident, filename, up), 'source' + ext); j.ac_ident = ident
+            else: source = up
+            files, asms, vrep = s.unpack(j, source, filename)
+            if not s.ac: os.remove(up)    # the extracted copy is all that is needed; a 1.4 GB upload would otherwise stay on disk
             if asms: inst, parts, missing = s.plan(j, files, asms)
             else:    # standalone parts: one identity instance each
                 inst, parts, missing = [], {}, []
@@ -276,19 +405,12 @@ class Server:
             # itself. Index-addressed rather than keyed in the URL so an arbitrary/duplicate PDF
             # filename never needs its own sanitizing; the key->filename mapping is for the viewer
             # to label and, on a collision, let the user pick among several candidates.
-            pdfs = walk(src, '.pdf'); j.doc_files = pdfs
-            threading.Thread(target=s.extract_drawings, args=(j, src), daemon=True).start()
-            threading.Thread(target=s.extract_properties, args=(j, files), daemon=True).start()
+            pdfs = walk(j.src, '.pdf'); j.doc_files = pdfs
+            dthreads = [threading.Thread(target=s.extract_drawings, args=(j, j.src), daemon=True), threading.Thread(target=s.extract_properties, args=(j, files), daemon=True)]
+            for t in dthreads: t.start()
+            j.side_threads = dthreads
             docs = {}
             for i, p in enumerate(pdfs): docs.setdefault(part_key(os.path.basename(p)), []).append(dict(idx=i, filename=os.path.basename(p)))
-            # Pause here for the viewer's "pick which assemblies/parts to load" modal (large
-            # imports only -- the viewer decides, this just waits): the client already has the
-            # full instance/part list from the 'plan' event below, so this does not need to send
-            # anything more -- it only needs to hear back which instance ids to actually convert.
-            # A client that never answers (closed tab, older viewer) does not hang the job
-            # forever: after --select-timeout seconds this proceeds as if "all" had been selected,
-            # i.e. exactly today's behavior.
-            leaf_ids = {i['id'] for i in inst if i['part']}
             # Diagnostic for "why is everything level 1": straight from the XML, not a guess --
             # how many .sldasm files the zip actually contained, which of those plan() actually
             # walked as a top-level assembly (j.used_asms, set inside plan() itself -- empty for
@@ -297,92 +419,131 @@ class Server:
             # assembly_refs comes back 0 against a real, present .sldasm, the component tree
             # itself has no sub-assembly nesting to find -- not a parsing bug.
             assembly_refs = sum(1 for i in inst if i.get('assembly'))
-            j.emit('plan', name=os.path.splitext(filename)[0], instances=inst, parts=[{k: v for k, v in p.items() if k not in ('path', 'bbox')} for p in parts.values()], missing=missing, skipped=getattr(j, 'skipped', []), duplicates_hidden=j.dup_hidden, virtual=dict(written=len(vrep['written']), unmatched=vrep['unmatched'], ambiguous=[a['name'] for a in vrep['ambiguous']]), docs=docs,
+            # Pause after 'plan' for the viewer's "pick which assemblies/parts to load" modal (large
+            # imports only -- the viewer decides, this just waits): the client already has the
+            # full instance/part list from the 'plan' event, so this only needs to hear back which
+            # instance ids to actually convert. A client that never answers (closed tab, older
+            # viewer) does not hang the job forever: see wait_select().
+            j.emit('plan', name=os.path.splitext(filename)[0], instances=inst, parts=[{k: v for k, v in p.items() if k not in ('path', 'bbox')} for p in parts.values()], missing=missing, skipped=getattr(j, 'skipped', []), duplicates_hidden=j.dup_hidden if asms else [], virtual=dict(written=len(vrep['written']), unmatched=vrep['unmatched'], ambiguous=[a['name'] for a in vrep['ambiguous']]), docs=docs,
                    sldasm_files_found=len(asms), top_level_assemblies=[os.path.basename(a) for a in getattr(j, 'used_asms', [])], assembly_refs=assembly_refs, part_refs=len(inst) - assembly_refs)
-            # A single flat wait can't tell "genuinely abandoned" from "a person still has the
-            # 'choose what to load' modal open but got pulled away for a while" -- no fixed
-            # --select-timeout is ever long enough for every real interruption, and picking a
-            # bigger one just makes a truly abandoned tab wait that much longer to fail open. So
-            # instead this re-checks in short slices against last_select_activity, which /keepalive
-            # bumps while that modal is actually on screen: real engagement (even just having the
-            # page open and pinging) keeps pushing the deadline out indefinitely, while a tab that
-            # never sends a ping at all -- closed, crashed, or an older viewer that doesn't know
-            # about /keepalive -- still converges on the configured timeout exactly as before.
-            j.last_select_activity = time.time()
-            while True:
-                remaining = s.a.select_timeout - (time.time() - j.last_select_activity)
-                if remaining <= 0: break                        # idle (no answer, no keepalive) for the full timeout: fail open for real
-                if j.convert_ready.wait(min(remaining, 30)): break  # explicit /select or cancel arrived
-            # Event.wait(timeout) timing out does NOT set the event -- only .set() does. Without
-            # this, a /select that arrives after the timeout already fired would still find
-            # convert_ready unset, pass S.select()'s "already closed?" check, and get a
-            # misleading {ok: true} back even though this thread already read j.selected and
-            # moved on; the late answer would be silently ignored despite claiming success. This
-            # closes the gate for real the moment the wait is over, by whichever path it ended.
-            j.convert_ready.set()
-            if j.cancel:
-                j.emit('job_done', ok=False, error='cancelled', cancelled=True, seconds=round(time.time() - j.t0, 1)); j.done = True; return
-            sel = j.selected if j.selected is not None else 'all'  # no answer within the timeout: fail open, convert everything
-            chosen = leaf_ids if sel == 'all' else (leaf_ids & sel)
-            j.emit('convert_started', instances_selected=len(chosen), instances_total=len(leaf_ids))
-            # Everything below this point only ever dealt with real (non-assembly) instances --
-            # dropping deselected leaves and every assembly row here keeps that true, rather than
-            # teaching the rest of run() about either concept.
-            inst = [i for i in inst if i['id'] in chosen]
+            if not s.wait_select(j):
+                if getattr(j, 'ac_ident', None): s.save_cache(j)    # the plan is still worth keeping
+                return
+            inst = s.chosen_instances(j, inst)
             need = {i['part'] for i in inst if not i['suppressed']}
             todo = sorted((parts[k] for k in need if parts[k]['path']), key=lambda p: p['bytes'])
             for k in need:
                 if not parts[k]['path']: j.emit('part_failed', key=k, reason='missing_file')
-            counts = dict(ok=0, bad=len(need) - len(todo), total=len(need)); lk = threading.Lock()
-            # one numpy thread per worker: N workers x N BLAS threads oversubscribes a laptop and turns slow parts into timeouts
-            env = dict(os.environ, SLDPRT_CACHE=s.cache, OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', MKL_NUM_THREADS='1'); retry = []
-            os.makedirs(os.path.join(j.dir, 'parts'), exist_ok=True)
-            def work(p, timeout=None, last=False):
-                if j.cancel: return
-                out = os.path.join(j.dir, 'parts', p['key'] + '.glb'); j.emit('part_started', key=p['key']); t1 = time.time()
-                try:
-                    # -E (not -I): -I also drops the user site-packages dir, which is where a
-                    # venv-less `pip install --user numpy scipy` (our own Windows setup script)
-                    # puts them -- under -I those imports 404 even though serve.py's own process
-                    # (started without -I) can see them fine. -E alone still ignores every PYTHON*
-                    # env var this subprocess would otherwise inherit.
-                    pr = subprocess.Popen([sys.executable, '-E', os.path.join(HERE, 'warm.py'), p['path'], SCHEMA, out, json.dumps(p.get('bbox'))], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
-                    j.procs.add(pr)
-                    try: so, se = pr.communicate(timeout=timeout or s.a.timeout)
-                    except subprocess.TimeoutExpired: pr.kill(); pr.communicate(); res = dict(ok=False, error='timeout')
-                    else: res = json.loads(so.strip().splitlines()[-1]) if so.strip() else dict(ok=False, error='crashed: ' + se[-120:])
-                    j.procs.discard(pr)
-                except Exception as e: res = dict(ok=False, error='error:' + repr(e)[:100])
-                if j.cancel: return
-                if res.get('error') == 'timeout' and not last:      # slow machine, not a broken part: retried below with more time and less contention
-                    retry.append(p); j.emit('part_retry', key=p['key'], after_s=round(time.time() - t1)); return
-                with lk:
-                    if res.get('ok'): counts['ok'] += 1; j.ready[p['key']] = out
-                    else: counts['bad'] += 1
-                if res.get('ok'): j.emit('part_done', key=p['key'], url=f'/jobs/{j.id}/parts/{p["key"]}.glb', tris=res['tris'], failed_faces=res['failed_faces'], sec=res['sec'])
-                if res.get('ok') and res.get('features'):
-                    try: j.emit('part_features', key=p['key'], features=json.load(open(out + '.features.json')))
-                    except Exception: pass
-                else: j.emit('part_failed', key=p['key'], reason=res.get('error', 'error'), **({'class': res['class']} if res.get('class') else {}))
-                ready = [i for i in inst if i['part'] in j.ready]
-                j.emit('progress', parts_done=counts['ok'] + counts['bad'], parts_total=counts['total'], instances_ready=len(ready), instances_total=len(inst), elapsed_s=round(time.time() - j.t0, 1))
-            with ThreadPoolExecutor(max(1, s.a.jobs)) as ex: list(ex.map(work, todo))
-            if retry and not j.cancel:
-                with ThreadPoolExecutor(max(1, s.a.jobs // 2)) as ex: list(ex.map(lambda p: work(p, s.a.timeout * s.a.retry_factor, True), sorted(retry, key=lambda p: p['bytes'])))
+            counts = dict(ok=0, bad=len(need) - len(todo), total=len(need))
+            # the mates report reads the assembly and its parts' faces on its own: it runs alongside the conversion (on the core --jobs leaves free)
+            # instead of after the last part, where it added a minute to every Hydro import
+            mt = threading.Thread(target=s.emit_mates, args=(j, max(j.used_asms, key=os.path.getsize)), daemon=True) if getattr(j, 'used_asms', None) else None
+            if mt: mt.start()
+            s.convert_parts(j, inst, todo, counts)
             j.inst = inst
-            if getattr(j, 'used_asms', None) and not j.cancel:
-                try:
-                    from sldasm_mates import build_report
-                    os.environ['SLD_SEARCH_ROOT'] = os.path.join(j.dir, 'src')    # mate resolution reads part faces: it must find parts and virtual components too
-                    rep = build_report(max(j.used_asms, key=os.path.getsize), SCHEMA)
-                    j.emit('mates', **json.loads(json.dumps(dict(joints=rep['joints'], mates=[{k: m[k] for k in ('name', 'type', 'entities', 'params', 'check') if k in m} for m in rep['mates']]), default=_np)))
-                except Exception as e: j.emit('mates_unavailable', reason=repr(e)[:150])
+            if mt: mt.join()
+            if getattr(j, 'ac_ident', None): s.save_cache(j)    # before job_done: a viewer that opens the file again right away finds it
             j.emit('job_done', ok=counts['bad'] == 0, parts_ok=counts['ok'], parts_failed=counts['bad'], cancelled=j.cancel, seconds=round(time.time() - j.t0, 1))
-        except Exception as e: j.emit('job_done', ok=False, error=repr(e)[:200], cancelled=j.cancel, seconds=round(time.time() - j.t0, 1))
+        except Exception as e:
+            if getattr(j, 'ac_ident', None) and not getattr(j, 'cached', False): s.ac.drop(j.ac_ident)     # a broken import is not worth replaying
+            j.emit('job_done', ok=False, error=repr(e)[:200], cancelled=j.cancel, seconds=round(time.time() - j.t0, 1))
         finally: j.done = True
+    def run_cached(s, j, filename, ident, m):
+        """a second open of a file the cache has: the recorded plan, drawings, properties, mates and part GLBs at once;
+        only parts it does not have yet (left out of the earlier selection) are converted, from the kept source"""
+        d = s.ac.dir(ident); j.ac_ident = ident; j.cached = True
+        threading.Thread(target=s.ac.evict, kwargs=dict(keep={ident}), daemon=True).start()     # a lowered --asm-cache-gb applies from the next open
+        j.doc_files = [os.path.join(d, 'docs', '%d.pdf' % i) for i in range(m.get('docs_n', 0))]
+        j.sheet_files = [os.path.join(d, 'sheets', '%d.png' % i) for i in range(m.get('sheets_n', 0))]
+        if m.get('drawings'): j.emit('drawings', drawings=m['drawings'])
+        for b in m.get('properties') or []: j.emit('properties', files=b)
+        j.emit('plan', **dict(m['plan'], name=os.path.splitext(filename)[0], cached=True))
+        info = m.get('partinfo') or {}
+        j.parts = {k: dict(key=k, file=v.get('file'), path=None, rel=v.get('rel'), bytes=v.get('bytes', 0), bbox=v.get('bbox')) for k, v in info.items()}
+        if not s.wait_select(j): return
+        inst = s.chosen_instances(j, m['plan']['instances']); j.inst = inst
+        need = {i['part'] for i in inst if not i['suppressed']}
+        counts = dict(ok=0, bad=0, total=len(need)); todo = []
+        for k in sorted(need):
+            r = m['parts'].get(k); glb = os.path.join(d, 'parts', k + '.glb')
+            if r and r.get('ok') and os.path.exists(glb):
+                counts['ok'] += 1; j.ready[k] = glb
+                j.emit('part_done', key=k, url=f'/jobs/{j.id}/parts/{k}.glb', tris=r['tris'], failed_faces=r['failed_faces'], sec=r.get('sec', 0), cached=True)
+                if os.path.exists(glb + '.features.json'):
+                    try: j.emit('part_features', key=k, features=json.load(open(glb + '.features.json')))
+                    except Exception: pass
+                s.progress(j, inst, counts)
+            elif r and not r.get('ok'):
+                counts['bad'] += 1; j.emit('part_failed', key=k, reason=r.get('reason', 'error'), **({'class': r['class']} if r.get('class') else {})); s.progress(j, inst, counts)
+            else: todo.append(k)
+        has_mates = 'mates' in m or 'mates_unavailable' in m
+        if (todo or (m.get('main_asm') and not has_mates)) and not j.cancel:
+            s.ensure_src(j)
+            recs = []
+            for k in todo:
+                p = j.parts.get(k)
+                if p and p.get('path'): recs.append(p)
+                else: counts['bad'] += 1; j.emit('part_failed', key=k, reason='missing_file')
+            s.convert_parts(j, inst, sorted(recs, key=lambda p: p['bytes']), counts)
+        if not j.cancel:
+            if 'mates' in m: j.emit('mates', **m['mates'])
+            elif 'mates_unavailable' in m: j.emit('mates_unavailable', **m['mates_unavailable'])
+            elif m.get('main_asm'): s.emit_mates(j, os.path.join(j.src, m['main_asm']))
+        if todo or not has_mates: s.save_cache(j)        # what this open added (parts left out before, the mates)
+        j.emit('job_done', ok=counts['bad'] == 0, parts_ok=counts['ok'], parts_failed=counts['bad'], cancelled=j.cancel, seconds=round(time.time() - j.t0, 1), cached=True, converted=len(todo))
+    def ensure_src(s, j):
+        """a cache-hit job's source, extracted on first need (parts to convert, mates, assembly.glb)"""
+        with j.cv:
+            if getattr(j, 'src', None): return
+        m = s.ac.get(j.ac_ident); s.unpack(j, s.ac.source(j.ac_ident, m), m['filename'])
+        for p in j.parts.values():
+            if p.get('rel'): p['path'] = os.path.join(j.src, p['rel'])
+    def save_cache(s, j):
+        """what this job produced goes into its cache entry (merged with what an earlier open put there)"""
+        try:
+            ident = j.ac_ident; d = s.ac.dir(ident); ev = list(j.events)
+            plan = next((dd for e, dd in ev if e == 'plan'), None)
+            if plan is None: return s.ac.drop(ident)        # failed before planning: nothing worth keeping
+            for t in getattr(j, 'side_threads', []): t.join(timeout=600)
+            ev = list(j.events)
+            res = {}; feats = {}
+            for e, dd in ev:
+                if e == 'part_done' and dd['key'] in j.ready: res[dd['key']] = dict(ok=True, tris=dd['tris'], failed_faces=dd['failed_faces'], sec=dd.get('sec', 0))
+                elif e == 'part_failed' and not re.match(r'^(timeout|crashed|error:|worker:|cancel)', str(dd.get('reason', ''))):
+                    res[dd['key']] = dict(ok=False, reason=dd.get('reason'), **({'class': dd['class']} if dd.get('class') else {}))
+            os.makedirs(os.path.join(d, 'parts'), exist_ok=True)
+            for k, r in res.items():
+                if not r['ok']: continue
+                dst = os.path.join(d, 'parts', k + '.glb'); src = j.ready[k]
+                if os.path.abspath(src) == os.path.abspath(dst): continue
+                for a, b in ((src, dst), (src + '.features.json', dst + '.features.json')):
+                    if not os.path.exists(a): continue
+                    try:
+                        if os.path.exists(b): os.remove(b)
+                        os.link(a, b)        # same disk: no copy
+                    except OSError: shutil.copyfile(a, b)
+            def put(m):
+                if not getattr(j, 'cached', False):
+                    src_root = getattr(j, 'src', None)
+                    m['plan'] = {k: v for k, v in plan.items() if k not in ('name', 'cached')}
+                    m['partinfo'] = {k: dict(file=p.get('file'), rel=os.path.relpath(p['path'], src_root) if p.get('path') and src_root else None, bytes=p.get('bytes', 0), bbox=p.get('bbox')) for k, p in getattr(j, 'parts', {}).items()}
+                    if getattr(j, 'used_asms', None): m['main_asm'] = os.path.relpath(max(j.used_asms, key=os.path.getsize), src_root)
+                    os.makedirs(os.path.join(d, 'docs'), exist_ok=True); os.makedirs(os.path.join(d, 'sheets'), exist_ok=True)
+                    for i, f in enumerate(j.doc_files): shutil.copyfile(f, os.path.join(d, 'docs', '%d.pdf' % i))
+                    for i, f in enumerate(j.sheet_files): shutil.copyfile(f, os.path.join(d, 'sheets', '%d.png' % i))
+                    m['docs_n'] = len(j.doc_files); m['sheets_n'] = len(j.sheet_files)
+                    m['drawings'] = next((dd['drawings'] for e, dd in ev if e == 'drawings'), None)
+                    m['properties'] = [dd['files'] for e, dd in ev if e == 'properties']
+                for e, dd in ev:
+                    if e in ('mates', 'mates_unavailable') and e not in m: m[e] = dd
+                m['parts'].update(res)
+            s.ac.update(ident, put); s.ac.evict(keep={ident})
+        except Exception as e:
+            print('assembly cache: not saved:', repr(e)[:200], file=sys.stderr, flush=True)
     def assembly_glb(s, j):
         from sldprt2glb import load_part
         from export import write_glb_scene
+        if getattr(j, 'cached', False): s.ensure_src(j)
         os.environ['SLDPRT_CACHE'] = s.cache; parts = {}; kids = []
         for i in getattr(j, 'inst', []):
             if i['suppressed'] or i['part'] not in j.ready: continue
@@ -435,6 +596,10 @@ def make_handler(S):
                 n = int(self.headers.get('Content-Length', 0))
                 try: body = json.loads(self.rfile.read(n) or b'{}')
                 except ValueError: return self._json(400, dict(error='bad json'))
+                if 'cached' in body:    # "do you already have this file?" (its identity, asmcache.py): yes starts the import, no is a 404 and the viewer uploads
+                    ident = body.get('cached'); fn = os.path.basename(str(body.get('filename') or 'model.zip'))
+                    if not S.ac or not valid_id(ident) or not S.ac.get(ident): return self._json(404, dict(error='not cached'))
+                    return self._json(200, dict(job=S.start_cached(ident, fn).id, cached=True))
                 url = body.get('url', '')
                 if not S.a.token: return self._json(403, dict(error='import from URL needs --token (the helper must not fetch URLs for unauthenticated callers)'))
                 bad = S.url_ok(url)
@@ -486,7 +651,7 @@ def make_handler(S):
                     f.write(b); n -= len(b)
             self._json(200, dict(offset=S.upload_offset(meta['id'])))
         def do_GET(self):
-            if self.path.split('?')[0] == '/health': return self._json(200, dict(ok=True, version=VERSION, auth=bool(S.a.token), replay=bool(S.a.replay)))
+            if self.path.split('?')[0] == '/health': return self._json(200, dict(ok=True, version=VERSION, auth=bool(S.a.token), replay=bool(S.a.replay), cache=bool(S.ac), workers='persistent' if S.pool else 'one-shot'))
             if not self._auth(): return
             self.path = self.path.split('?')[0]
             if self.path == '/jobs': return self._json(200, dict(jobs=S.job_list()))
@@ -546,7 +711,10 @@ def main():
     ap.add_argument('--allow-host', action='append', default=['github.com', 'githubusercontent.com'], help='hosts the helper may download from (import by URL); subdomains included')
     ap.add_argument('--public-url', help='the https URL of the tunnel to this helper; prints a ready-to-open ipb_viz link for the phone')
     ap.add_argument('--viewer', default='https://ronclemens.github.io/ipb_viz/')
-    ap.add_argument('--no-cache', action='store_true', help='bypass the conversion cache for this run: nothing is read from it or written to it (the cache files stay; delete <work>/cache to clear them)')
+    ap.add_argument('--no-cache', action='store_true', help='bypass the conversion caches for this run (parts and whole assemblies): nothing is read from them or written to them (the files stay; delete <work>/cache and <work>/asm to clear them)')
+    ap.add_argument('--asm-cache-gb', type=float, default=20, help='size limit of the whole-assembly cache (<work>/asm: each imported file with its converted parts, so opening it again skips the upload and the conversion); least recently used entries go first; 0 turns it off')
+    ap.add_argument('--order', choices=['mixed', 'small-first', 'big-first'], default='mixed', help='which parts the workers take first: mixed (default; a third of the workers start on the biggest parts, the rest on the smallest), small-first (the old order), big-first')
+    ap.add_argument('--one-shot-workers', action='store_true', help='start a new Python process per part (the old way) instead of keeping --jobs conversion workers running')
     a = ap.parse_args(); a.origins = set(a.origin)
     if a.no_cache: os.environ['SLDPRT_NO_CACHE'] = '1'    # inherited by the conversion workers
     if a.token == 'auto': import secrets; a.token = secrets.token_urlsafe(18)
