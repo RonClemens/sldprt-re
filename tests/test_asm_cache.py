@@ -62,6 +62,8 @@ def main():
         check('a --no-cache --one-shot-workers helper says so in /health', ref.health.get('cache') is False and ref.health.get('workers') == 'one-shot', ref.health)
         _, rev, rglb = ref.open(z); ref.stop(); R = summary(rev, rglb)
         check('reference import converts parts', len(R['tris']) >= 3, R['tris'])
+        both = {d['key'] for e, d in rev if e == 'part_done'} & {d['key'] for e, d in rev if e == 'part_failed'}
+        check('no part is reported both done and failed', not both, sorted(both))
         H = Helper(os.path.join(tmp, 'w'))
         check('/health: assembly cache on, persistent workers', H.health.get('cache') is True and H.health.get('workers') == 'persistent', H.health)
         # first open: only the instances of two parts

@@ -333,16 +333,18 @@ class Server:
             with lk:
                 if res.get('ok'): counts['ok'] += 1; j.ready[p['key']] = out
                 else: counts['bad'] += 1
-            if res.get('ok'): j.emit('part_done', key=p['key'], url=f'/jobs/{j.id}/parts/{p["key"]}.glb', tris=res['tris'], failed_faces=res['failed_faces'], sec=res['sec'])
-            if res.get('ok') and res.get('features'):
-                try: j.emit('part_features', key=p['key'], features=json.load(open(out + '.features.json')))
-                except Exception: pass
+            if res.get('ok'):
+                j.emit('part_done', key=p['key'], url=f'/jobs/{j.id}/parts/{p["key"]}.glb', tris=res['tris'], failed_faces=res['failed_faces'], sec=res['sec'])
+                if res.get('features'):
+                    try: j.emit('part_features', key=p['key'], features=json.load(open(out + '.features.json')))
+                    except Exception: pass
+            # (0.1 sent this part_failed also after the part_done of a part with no features: the viewer then drew it as failed)
             else: j.emit('part_failed', key=p['key'], reason=res.get('error', 'error'), **({'class': res['class']} if res.get('class') else {}))
             s.progress(j, inst, counts)
-        # Order (--order): 'mixed' (default) has a third of the workers (at least one) start on the biggest parts while the rest go
-        # smallest first, so the first parts still show at once and the big ones are not all left for the end, where they used to keep
-        # one or two workers busy for minutes after the others had nothing left (Hydro: 90% of the parts at 935 s, the last at 2,017 s).
-        order = getattr(s.a, 'order', 'mixed'); dq = collections.deque(todo); dl = threading.Lock(); n = max(1, s.a.jobs)
+        # Order (--order): 'small-first' (default) shows the most parts soonest. 'mixed' (a third of the workers start on the biggest parts)
+        # was measured on Hydro (docs/perf-helper.md): it ends at the same time (the end is set by the total work, which the biggest part
+        # fits inside) and shows parts later (90% at 655 s instead of 492 s), so it is not the default.
+        order = getattr(s.a, 'order', 'small-first'); dq = collections.deque(todo); dl = threading.Lock(); n = max(1, s.a.jobs)
         big = 0 if order == 'small-first' or n == 1 and order == 'mixed' else n if order == 'big-first' else max(1, n // 3)
         def runner(from_big):
             while not j.cancel:
@@ -509,7 +511,7 @@ class Server:
             res = {}; feats = {}
             for e, dd in ev:
                 if e == 'part_done' and dd['key'] in j.ready: res[dd['key']] = dict(ok=True, tris=dd['tris'], failed_faces=dd['failed_faces'], sec=dd.get('sec', 0))
-                elif e == 'part_failed' and not re.match(r'^(timeout|crashed|error:|worker:|cancel)', str(dd.get('reason', ''))):
+                elif e == 'part_failed' and dd['key'] not in j.ready and not re.match(r'^(timeout|crashed|error:|worker:|cancel)', str(dd.get('reason', ''))):
                     res[dd['key']] = dict(ok=False, reason=dd.get('reason'), **({'class': dd['class']} if dd.get('class') else {}))
             os.makedirs(os.path.join(d, 'parts'), exist_ok=True)
             for k, r in res.items():
@@ -713,7 +715,7 @@ def main():
     ap.add_argument('--viewer', default='https://ronclemens.github.io/ipb_viz/')
     ap.add_argument('--no-cache', action='store_true', help='bypass the conversion caches for this run (parts and whole assemblies): nothing is read from them or written to them (the files stay; delete <work>/cache and <work>/asm to clear them)')
     ap.add_argument('--asm-cache-gb', type=float, default=20, help='size limit of the whole-assembly cache (<work>/asm: each imported file with its converted parts, so opening it again skips the upload and the conversion); least recently used entries go first; 0 turns it off')
-    ap.add_argument('--order', choices=['mixed', 'small-first', 'big-first'], default='mixed', help='which parts the workers take first: mixed (default; a third of the workers start on the biggest parts, the rest on the smallest), small-first (the old order), big-first')
+    ap.add_argument('--order', choices=['mixed', 'small-first', 'big-first'], default='small-first', help='which parts the workers take first: small-first (default: the most parts soonest), mixed (a third of the workers start on the biggest parts; measured: same end, later middle, see docs/perf-helper.md), big-first')
     ap.add_argument('--one-shot-workers', action='store_true', help='start a new Python process per part (the old way) instead of keeping --jobs conversion workers running')
     a = ap.parse_args(); a.origins = set(a.origin)
     if a.no_cache: os.environ['SLDPRT_NO_CACHE'] = '1'    # inherited by the conversion workers

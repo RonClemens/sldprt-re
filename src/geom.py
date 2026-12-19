@@ -35,9 +35,16 @@ class Nurbs:
         return s._out(B@s.P)
     def surface(s,u,v):
         u=np.clip(np.asarray(u,float),*s.urange); v=np.clip(np.asarray(v,float),*s.vrange)
-        Bu=BSpline.design_matrix(u,s.ku,s.du,extrapolate=False).toarray()
-        Bv=BSpline.design_matrix(v,s.kv,s.dv,extrapolate=False).toarray()
-        H=np.einsum('mi,mj,ijd->md',Bu,Bv,s.P)
+        Bu=BSpline.design_matrix(u,s.ku,s.du,extrapolate=False)
+        Bv=BSpline.design_matrix(v,s.kv,s.dv,extrapolate=False)
+        m=len(u); a=s.du+1; b=s.dv+1
+        if Bu.nnz==m*a and Bv.nnz==m*b and (np.diff(Bu.indptr)==a).all() and (np.diff(Bv.indptr)==b).all():
+            # each point depends on only (du+1)x(dv+1) control points: gather those and blend them, instead of a dense
+            # m x nu x nv product over every control point (82% of a big spline part's conversion time before)
+            Nu=Bu.data.reshape(m,a); Iu=Bu.indices.reshape(m,a); Nv=Bv.data.reshape(m,b); Iv=Bv.indices.reshape(m,b)
+            H=np.einsum('ma,mb,mabd->md',Nu,Nv,s.P[Iu[:,:,None],Iv[:,None,:]])
+        else:
+            H=np.einsum('mi,mj,ijd->md',Bu.toarray(),Bv.toarray(),s.P)
         return s._out(H)
 class Surf:
     periodic_u=False
