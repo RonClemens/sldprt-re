@@ -21,6 +21,7 @@ class Job:
         s.events = []; s.cv = threading.Condition(); s.cancel = False; s.procs = set(); s.done = False
         s.ready = {}      # key -> glb path
         s.doc_files = []  # index -> extracted drawing PDF path (see GET /jobs/<id>/docs/<n>.pdf)
+        s.preview_files = []  # index -> a stage of a big part's progressive detail (GET /jobs/<id>/previews/<n>.glb, preview.py)
         s.sheet_files = []  # index -> sheet preview PNG of a SolidWorks drawing (see GET /jobs/<id>/sheets/<n>.png and the 'drawings' event)
         s.t0 = time.time()
         s.convert_ready = threading.Event()  # set once the client has POSTed /select (or the wait times out)
@@ -310,7 +311,8 @@ class Server:
         os.makedirs(os.path.join(j.dir, 'parts'), exist_ok=True)
         def convert_one(p, out, timeout):
             if s.pool:      # a persistent worker (convpool.py): no interpreter start or imports per part
-                return s.pool.run(p['path'], SCHEMA, out, p.get('bbox'), timeout, on_proc=j.procs.add, off_proc=j.procs.discard)
+                return s.pool.run(p['path'], SCHEMA, out, p.get('bbox'), timeout, on_proc=j.procs.add, off_proc=j.procs.discard,
+                                  on_preview=None if getattr(s.a, 'no_preview', False) else (lambda pv: s.preview(j, p['key'], pv)))
             # -E (not -I): -I also drops the user site-packages dir, which is where a
             # venv-less `pip install --user numpy scipy` (our own Windows setup script)
             # puts them -- under -I those imports 404 even though serve.py's own process
@@ -357,6 +359,11 @@ class Server:
         for t in ts: t.join()
         if retry and not j.cancel:
             with ThreadPoolExecutor(max(1, s.a.jobs // 2)) as ex: list(ex.map(lambda p: work(p, s.a.timeout * s.a.retry_factor, True), sorted(retry, key=lambda p: p['bytes'])))
+    def preview(s, j, key, pv):
+        """a stage of a big part's progressive detail (preview.py): points, then faces; the solid follows as part_done"""
+        if j.cancel or key in j.ready: return
+        with j.cv: n = len(j.preview_files); j.preview_files.append(pv['file'])
+        j.emit('part_preview', key=key, url=f'/jobs/{j.id}/previews/{n}.glb', **{k: v for k, v in pv.items() if k != 'file'})
     def progress(s, j, inst, counts):
         ready = [i for i in inst if i['part'] in j.ready]
         j.emit('progress', parts_done=counts['ok'] + counts['bad'], parts_total=counts['total'], instances_ready=len(ready), instances_total=len(inst), elapsed_s=round(time.time() - j.t0, 1))
@@ -661,7 +668,7 @@ def make_handler(S):
             if m:
                 u = S._up(m.group(1))
                 return self._json(200, dict(offset=S.upload_offset(u['id']), size=u['size'])) if u else self._json(404, dict(error='unknown upload'))
-            m = re.match(r'^/jobs/(\w+)/(events|assembly\.glb|parts/([\w.-]+)\.glb|docs/(\d+)\.pdf|sheets/(\d+)\.png)$', self.path)
+            m = re.match(r'^/jobs/(\w+)/(events|assembly\.glb|parts/([\w.-]+)\.glb|docs/(\d+)\.pdf|sheets/(\d+)\.png|previews/(\d+)\.glb)$', self.path)
             j = S.jobs.get(m.group(1)) if m else None
             if not j: return self._json(404, dict(error='not found'))
             if m.group(4) is not None:    # a drawing PDF, addressed by index (see run()'s docs map) rather than by its own filename
@@ -674,6 +681,12 @@ def make_handler(S):
                 idx = int(m.group(5)); path = j.sheet_files[idx] if 0 <= idx < len(j.sheet_files) else None
                 if not path or not os.path.exists(path): return self._json(404, dict(error='not found'))
                 sz = os.path.getsize(path); self.send_response(200); self._cors(); self.send_header('Content-Type', 'image/png'); self.send_header('Content-Length', str(sz)); self.send_header('Cache-Control', 'private, max-age=3600'); self.end_headers()
+                with open(path, 'rb') as f: shutil.copyfileobj(f, self.wfile)
+                return
+            if m.group(6) is not None:    # a preview stage, addressed by the index its part_preview event gave
+                idx = int(m.group(6)); path = j.preview_files[idx] if 0 <= idx < len(j.preview_files) else None
+                if not path or not os.path.exists(path): return self._json(404, dict(error='not found'))
+                sz = os.path.getsize(path); self.send_response(200); self._cors(); self.send_header('Content-Type', 'model/gltf-binary'); self.send_header('Content-Length', str(sz)); self.end_headers()
                 with open(path, 'rb') as f: shutil.copyfileobj(f, self.wfile)
                 return
             if m.group(2) == 'events':
@@ -716,6 +729,7 @@ def main():
     ap.add_argument('--no-cache', action='store_true', help='bypass the conversion caches for this run (parts and whole assemblies): nothing is read from them or written to them (the files stay; delete <work>/cache and <work>/asm to clear them)')
     ap.add_argument('--asm-cache-gb', type=float, default=20, help='size limit of the whole-assembly cache (<work>/asm: each imported file with its converted parts, so opening it again skips the upload and the conversion); least recently used entries go first; 0 turns it off')
     ap.add_argument('--order', choices=['mixed', 'small-first', 'big-first'], default='small-first', help='which parts the workers take first: small-first (default: the most parts soonest), mixed (a third of the workers start on the biggest parts; measured: same end, later middle, see docs/perf-helper.md), big-first')
+    ap.add_argument('--no-preview', action='store_true', help='do not send points and faces of a big part while it converts (part_preview), only the finished part')
     ap.add_argument('--one-shot-workers', action='store_true', help='start a new Python process per part (the old way) instead of keeping --jobs conversion workers running')
     a = ap.parse_args(); a.origins = set(a.origin)
     if a.no_cache: os.environ['SLDPRT_NO_CACHE'] = '1'    # inherited by the conversion workers

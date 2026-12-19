@@ -4,12 +4,19 @@ usage: warm.py part.SLDPRT schema [out.glb|-] [bbox-json|null]   -- run as a sub
 convert() is also what the persistent workers (worker.py) run, so both paths make the same files."""
 import json, os, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-def convert(path, schema, out=None, bbox=None):
+def convert(path, schema, out=None, bbox=None, emit=None):
+    """emit(dict): progressive detail of a big part while it converts (preview.py); None sends none"""
     t0 = time.time()
     from sldprt2glb import load_part
+    pv = None
+    if emit and out and out != '-':
+        from preview import Previewer
+        pv = Previewer(out, emit)
     try:
         bbox = tuple(map(tuple, bbox)) if bbox else None
-        P, N, I, c, fails = load_part(path, schema, bbox=bbox)
+        try: P, N, I, c, fails = load_part(path, schema, bbox=bbox, progress=pv)
+        finally:
+            if pv: pv.close()
         r = dict(ok=True, tris=len(I), failed_faces=len(fails))
         if out and out != '-':
             from export import write_glb

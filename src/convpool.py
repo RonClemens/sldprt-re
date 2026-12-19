@@ -62,8 +62,9 @@ class ConvPool:
         w.kill()
         with s.lock: s.all.discard(w)
 
-    def run(s, path, schema, out, bbox, timeout, on_proc=None, off_proc=None):
-        """convert one part in a worker; returns warm.py's result dict ({'ok': False, 'error': 'timeout'} after `timeout` s)"""
+    def run(s, path, schema, out, bbox, timeout, on_proc=None, off_proc=None, on_preview=None):
+        """convert one part in a worker; returns warm.py's result dict ({'ok': False, 'error': 'timeout'} after `timeout` s).
+        on_preview(stage dict) gets the part's progressive detail as it comes (preview.py); without it the worker sends none."""
         w = s.idle.get(); proc = None
         try:
             if w is None or not w.alive(): w = s._new()
@@ -71,11 +72,15 @@ class ConvPool:
             if on_proc: on_proc(proc)
             t0 = time.time()
             if not w.wait_ready(timeout): s._drop(w); w = None; return dict(ok=False, error='timeout')
-            try: w.proc.stdin.write(json.dumps(dict(path=path, schema=schema, out=out, bbox=bbox)) + '\n'); w.proc.stdin.flush()
+            try: w.proc.stdin.write(json.dumps(dict(path=path, schema=schema, out=out, bbox=bbox, preview=bool(on_preview))) + '\n'); w.proc.stdin.flush()
             except (BrokenPipeError, OSError): err = w.tail(); s._drop(w); w = None; return dict(ok=False, error='crashed: ' + err)
-            try: line = w.lines.get(timeout=max(0.1, timeout - (time.time() - t0)))
-            except queue.Empty: s._drop(w); w = None; return dict(ok=False, error='timeout')
-            if line is None: err = w.tail(); s._drop(w); w = None; return dict(ok=False, error='crashed: ' + err)
+            while True:
+                try: line = w.lines.get(timeout=max(0.1, timeout - (time.time() - t0)))
+                except queue.Empty: s._drop(w); w = None; return dict(ok=False, error='timeout')
+                if line is None: err = w.tail(); s._drop(w); w = None; return dict(ok=False, error='crashed: ' + err)
+                if not line.startswith('{"preview"'): break
+                try: on_preview and on_preview(json.loads(line)['preview'])
+                except Exception: pass
             w.used += 1
             if w.used >= s.recycle: s._drop(w); w = None    # replaced on next use
             try: return json.loads(line)

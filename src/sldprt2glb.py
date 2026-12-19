@@ -71,13 +71,13 @@ def _cache_file(path,bbox):
     from brep import TOL
     h=hashlib.sha1(open(path,'rb').read()+repr(bbox).encode()+repr(TOL).encode()+CACHE_VERSION.encode()+SELECT_RULE.encode()).hexdigest()    # tolerance is part of the key: a coarse and a fine mesh of one part must not collide
     os.makedirs(d,exist_ok=True); return os.path.join(d,h+'.npz')
-def load_part(path,schema,log=lambda *a:None,bbox=None):
+def load_part(path,schema,log=lambda *a:None,bbox=None,progress=None):
     """SLDPRT -> (P,N,I,color,fails) in part coordinates (meters). Set env SLDPRT_CACHE=dir to cache results on disk."""
     cf=_cache_file(path,bbox)
     if cf and os.path.exists(cf):
         z=np.load(cf,allow_pickle=False)
         return z['P'],z['N'],z['I'],tuple(z['color']),[tuple(x) for x in z['fails'].tolist()]
-    r=_load_part(path,schema,log,bbox)
+    r=_load_part(path,schema,log,bbox,progress)
     if cf:
         P,N,I,color,fails=r
         tmp=cf+'.%d.tmp.npz'%os.getpid()
@@ -183,7 +183,7 @@ def merge_meshes(rs):
     for r in rs:
         P.append(r[0]); N.append(r[1]); I.append(r[2]+base); base+=len(r[0]); fails.extend(r[4])
     return np.vstack(P),np.vstack(N),np.vstack(I),rs[0][3],fails
-def _load_part(path,schema,log,bbox):
+def _load_part(path,schema,log,bbox,progress=None):
     if is_ole2(path): raise ValueError('pre-2015 OLE2 SolidWorks file (unsupported)')
     st=read_streams(path); bodies,(seen,faceless,errs)=decode_bodies(st,schema,log)
     if not bodies:
@@ -192,9 +192,10 @@ def _load_part(path,schema,log,bbox):
         raise NoBody('empty','no Parasolid geometry in the file')
     chosen,rule,info=select_bodies(bodies); warn=cover_warning(chosen,bodies)
     log('bodies used',len(chosen),'of',info['distinct'],'distinct (',len(bodies),'decoded ), rule',rule+('' if info['nested'] is None else ', containment share %.0f%%'%(100*info['nested'])))
+    if progress: progress('bodies',chosen)    # preview.py: the part's edges as points while it meshes (progressive detail)
     rs=[]
     for c in chosen:
-        c['br'].bbox=bbox; rs.append(build_mesh(c['br'],tess.tess_face,log=log))
+        c['br'].bbox=bbox; rs.append(build_mesh(c['br'],tess.tess_face,log=log,progress=progress))
     r=merge_meshes(rs)
     if any(getattr(c['br'],'truncated',False) for c in chosen): r[4].append(('truncated','body cut off at 1 MiB in the file; geometry incomplete'))    # surfaced through the failed-face count
     if warn: r[4].append(('multibody',warn))

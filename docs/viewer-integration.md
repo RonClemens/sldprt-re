@@ -49,6 +49,7 @@ so `new THREE.Matrix4().fromArray(m)` applies directly.
 | `POST /jobs` (JSON `{"cached": identity, "filename"}`) | Starts an import of a file the helper already imported, **without an upload** (the whole-assembly cache, `docs/perf-helper.md`). `identity` is `src/asmcache.py`'s `file_identity` (the viewer computes the same in `sld-helper-client.js`, `fileIdentity`). `200 {job, cached: true}`, or `404` when the helper does not have it: upload as usual. Events are the same as a cold import's, with `cached: true` on `plan`, on each `part_done` that came from the cache, and on `job_done` (plus `converted`, the number of parts it still had to convert). |
 | `GET /jobs/{job}/events` | SSE stream of the events below (replays history on reconnect via `Last-Event-ID`). |
 | `GET /jobs/{job}/parts/{key}.glb` | One part, in part coordinates, shared by all of its instances. |
+| `GET /jobs/{job}/previews/{n}.glb` | One stage of a slow part's progressive detail: the `url` of a `part_preview` event (`docs/perf-helper.md`). |
 | `GET /jobs/{job}/assembly.glb` | The assembly with whatever has finished so far (the "export partial" button). |
 | `GET /jobs/{job}/docs/{n}.pdf` | A drawing PDF the upload's Pack-and-Go bundled alongside the model (`n` = the index from `plan`'s `docs`, not the filename -- see below). |
 | `GET /jobs/{job}/sheets/{n}.png` | The 640x480 preview image of one sheet of a SolidWorks drawing (`.SLDDRW`) the upload carried (`n` = the `idx` from the `drawings` event). |
@@ -97,6 +98,10 @@ so `new THREE.Matrix4().fromArray(m)` applies directly.
 - `convert_started {instances_selected, instances_total}` - sent once the pause above is resolved, before the first
   `part_started`. `instances_total` counts every leaf (non-assembly) instance from `plan`; `instances_selected` is how many
   will actually be converted.
+- `part_preview {key, url, stage, ...}` - progressive detail of a part still converting after a second (`docs/perf-helper.md`):
+  `stage: "points"` (with `points`, the part's edges as a glTF POINTS mesh) first, then `stage: "faces"` (with `faces_done`,
+  `faces_total`, `triangles`: the faces meshed so far) one or more times, always before that part's `part_done`. Only
+  the newest matters; a viewer may ignore them all. Not sent with `--no-preview` or for a cached part.
 - `part_started {key}` / `part_done {key, url, tris, failed_faces, sec}` / `part_failed {key, reason}`
   (reasons are short codes: `timeout`, `unsupported_surface:<type>`, `ole2`, `no_body`, `missing_file`, `error:<text>`). A part with no decodable body fails with `error:NoBody(... [class=<cls>: detail])` and the event also carries `class`: `reader_gap` (a body is present but could not be decoded: a body type/version the reader lacks), `faceless` (bodies decode, none has faces: wire/sheet/reference geometry) or `empty` (no Parasolid geometry in the file).
 - `part_features {key, features}` - after a part's `part_done`, its mechanical features (`src/features.py`), for placing a circuit board in its

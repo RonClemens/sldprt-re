@@ -56,12 +56,33 @@ such a part would show what is next: `BSpline.design_matrix` (now the larger sha
 projection (`BSurf.inv`, 12 fixed iterations for every point), and the ear clipping of the ring between a face's
 interior grid and its boundary (10 s of that part's 144 s). Next steps, by expected value:
 
-1. Progressive detail for big parts: the B-rep is decoded in a fraction of a second, so its edges (a wireframe) can be
-   sent at once, then its faces as each is meshed, then the final part. The viewer already shows a box per instance
-   from the plan. Starting big parts first does not help (measured above).
+1. ~~Progressive detail for big parts~~: done, see "Progressive detail" below.
 2. Faster spline meshing still: evaluate the basis once per knot span instead of through `design_matrix`, and stop the
    Newton projection per point once it has converged.
 3. Smaller GLBs (quantized positions and normals, `KHR_mesh_quantization`): Hydro's parts are 514 MB of GLB.
+
+## Progressive detail (points, faces, solid)
+
+A part that is still converting after `SLD_PREVIEW_AFTER` seconds (default 1.0) shows its progress in the viewer
+instead of a plain box, in three stages, each in the part's own coordinates:
+
+1. **Points**: the part's edges, sampled as dots (a glTF `POINTS` mesh, at most 30,000 points), sent once its bodies
+   are decoded, which takes well under a second even for Hydro's biggest parts.
+2. **Faces**: every face meshed so far, as a triangle mesh, sent again at most every `SLD_PREVIEW_EVERY` seconds
+   (default 2.0) while meshing goes on. The viewer draws it grey and see-through.
+3. **Solid**: the finished part (`part_done`), as before.
+
+Parts that finish within the first second (most of them) send no preview, so a small assembly sees no change and no
+extra traffic. `--no-preview` turns it off. Code: `src/preview.py` (the `Previewer` hook called by `export.build_mesh`
+after each face), `src/worker.py` / `src/convpool.py` (a `{"preview": ...}` line on the worker's stdout), `src/serve.py`
+(the `part_preview` event and `GET /jobs/{job}/previews/{n}.glb`). Tests: `tests/test_preview.py` here and
+`tests/sld-preview-browser.mjs` in ipb_viz.
+
+What it costs: each faces stage re-writes every face so far on the converting thread, so the next one waits at least
+30 times as long as the last write took (`SLD_PREVIEW_COST_RATIO`). Measured on Hydro's second-biggest part (13 MB
+file, about 90 s), converted twice each way: 88.5 / 89.9 s without previews against 107.7 / 104.0 s (+19%, 25
+stages) with a fixed 2 s interval, and 91.1 / 89.2 s against 90.6 / 97.1 s (+4% on average, 9 to 10 stages) with the
+adaptive one. Smaller parts (15 and 47 s) showed no difference beyond run-to-run noise.
 
 ## Reproducing
 
