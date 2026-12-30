@@ -1,5 +1,5 @@
 import json, struct, numpy as np
-def build_mesh(b, tess_face, log=print):
+def build_mesh(b, tess_face, log=print, progress=None):
     N=b.N
     # body colour
     ids={n['id']:n['string'] for n in N.values() if n['name']=='ATT_DEF_ID'}
@@ -21,6 +21,7 @@ def build_mesh(b, tess_face, log=print):
                 outside=bool((X.min(0)<lo-mg).any() or (X.max(0)>hi+mg).any())
         except Exception as e: fails.append((fid,repr(e))); continue
         faces.append(dict(fid=fid,X=X,t=np.array(t),sf=b.surf(f['surface']),f=f,mode=info['mode'],outside=outside))
+        if progress: progress('face',faces[-1])    # preview.py: the faces meshed so far
         log('face',fid,N[f['surface']]['name'],info['mode'],'tris',len(t))
     nout=sum(1 for fc in faces if fc['outside'])
     if nout and nout<=0.5*len(faces):    # most faces agree with the recorded box: drop the few that leave it (stray geometry). If most do not, the box does not describe this part (other configuration, flexible part): keep everything
